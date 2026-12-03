@@ -609,7 +609,10 @@ const firebaseConfig = {
         💡 提示：此設定會安全儲存在您的瀏覽器中，只需設定一次，多台電腦皆貼上相同設定即可共享資料。
       </div>
 
-      <div style="display: flex; gap: 10px; justify-content: flex-end; align-items: center;">
+      <div style="display: flex; gap: 10px; justify-content: flex-end; align-items: center; flex-wrap: wrap;">
+        <button type="button" id="btn-force-sync-cloud" onclick="if(window.handleForceCloudSync)window.handleForceCloudSync();" style="padding: 6px 14px; border: 1px solid #3b82f6; color: #3b82f6; background: transparent; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600;">
+          🔄 立即雙向同步
+        </button>
         <button type="button" id="btn-disconnect-cloud" onclick="if(window.handleDisconnectCloud)window.handleDisconnectCloud();" style="display:none; padding: 6px 12px; border: 1px solid #ef4444; color: #ef4444; background: transparent; border-radius: 6px; cursor: pointer; font-size: 12px;">
           清除設定並中斷
         </button>
@@ -654,6 +657,6 @@ window.closeCloudSyncModalDirect = closeCloudSyncModalDirect;
 <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-compat.js"></script>
 
 <!-- App script with cache buster -->
-<script src="js/app.js?v=20261108_silent_sync"></script>
+<script src="js/app.js?v=20261203_cloud_sync_fix"></script>
 </body>
 </html>
