@@ -142,9 +142,13 @@
     measurementId: "G-39ZHX604R6"
   };
   const FIREBASE_CONFIG_KEY = 'heptabase_firebase_config';
+  const CLIENT_ID = 'dev_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
   let firebaseDb = null;
   let firestoreUnsubscribe = null;
   let isRemoteUpdate = false;
+  let hasCompletedInitialCloudSync = false;
+  let hasUnsavedLocalChanges = false;
+  let lastCloudSyncTimeStr = '';
 
   // --- Local Storage Management ---
   const STORAGE_KEY = 'heptabase_journal_v2_db';
@@ -228,11 +232,34 @@
     }, 120);
   }
 
+  // 輕量化儲存：使用者正在連續輸入文字時呼叫，僅寫入記憶體、LocalStorage與排程雲端
+  // 絕不重複重新渲染側邊欄月曆與 KPI 樹，保障打字 100% 順暢不卡頓！
+  function saveTextData() {
+    try {
+      const curDay = state.journalData[state.selectedDate];
+      if (curDay) {
+        curDay.lastModified = Date.now();
+        delete curDay.isSampleData;
+      }
+      if (!isRemoteUpdate) {
+        hasUnsavedLocalChanges = true;
+      }
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.journalData));
+      syncDataToCloud();
+    } catch (e) {
+      console.error('Failed to save text data:', e);
+    }
+  }
+
   function saveData() {
     try {
       const curDay = state.journalData[state.selectedDate];
       if (curDay) {
         curDay.lastModified = Date.now();
+        delete curDay.isSampleData;
+      }
+      if (!isRemoteUpdate) {
+        hasUnsavedLocalChanges = true;
       }
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state.journalData));
       localStorage.setItem('heptabase_kpi_years', JSON.stringify(state.kpiYears));
@@ -252,6 +279,7 @@
     const yesterday = formatDateKey(new Date(Date.now() - 86400000));
 
     state.journalData[today] = {
+      isSampleData: true,
       reflection: {
         affirmation: '今天成功釐清了年誌、月誌與日誌的邏輯結構，並完成系統核心架構調整！',
         gratitude: '感謝團隊夥伴在主管會議資料準備上的即時協作與各業務科室的配合。',
@@ -296,6 +324,7 @@
     };
 
     state.journalData[yesterday] = {
+      isSampleData: true,
       reflection: {
         affirmation: '準時完成會議簡報初稿審核。',
         gratitude: '感謝長官與同仁提供寶貴的修改建議。',
@@ -308,7 +337,10 @@
       tags: ['會議']
     };
 
-    saveData();
+    // 僅寫入本地，絕不將範例資料推送至雲端覆蓋真實紀錄
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.journalData));
+    } catch (e) {}
   }
 
   // =========================================================
@@ -383,14 +415,52 @@
   function isUserCurrentlyTyping() {
     const el = document.activeElement;
     if (!el) return false;
-    const tag = el.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA') return true;
-    if (el.isContentEditable) return true;
-    if (el.classList && (el.classList.contains('reflection-input') || el.classList.contains('block-content'))) {
-      return true;
+    // 僅保護日誌編輯區內正在輸入的游標（避免登入畫面輸入框或搜尋欄誤擋初次雲端同步）
+    if (el.closest && el.closest('#journal-content-box')) {
+      const tag = el.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable) {
+        return true;
+      }
     }
     return false;
   }
+
+  function formatSyncClock() {
+    const now = new Date();
+    return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+  }
+
+  // 智慧逐日合併：依每日 lastModified 時間戳保留較新版本，避免多台電腦互蓋不同日期資料
+  function mergeJournalData(localData, remoteData) {
+    const merged = Object.assign({}, remoteData || {});
+    let localWonAnyDay = false;
+
+    Object.keys(localData || {}).forEach(dateKey => {
+      const localDay = localData[dateKey];
+      if (!localDay || localDay.isSampleData) return;
+
+      const remoteDay = merged[dateKey];
+      if (!remoteDay || remoteDay.isSampleData) {
+        // 僅本地有此日紀錄且為真實編輯，保留之
+        if (localDay.lastModified) {
+          merged[dateKey] = localDay;
+          localWonAnyDay = true;
+        }
+        return;
+      }
+
+      const localMod = typeof localDay.lastModified === 'number' ? localDay.lastModified : 0;
+      const remoteMod = typeof remoteDay.lastModified === 'number' ? remoteDay.lastModified : 0;
+      if (localMod > remoteMod) {
+        merged[dateKey] = localDay;
+        localWonAnyDay = true;
+      }
+    });
+
+    return { merged, localWonAnyDay };
+  }
+
+  let pendingRemoteData = null;
 
   function setupFirestoreListener() {
     if (!firebaseDb) return;
@@ -399,9 +469,13 @@
       firestoreUnsubscribe = null;
     }
 
+    hasCompletedInitialCloudSync = false;
     const docRef = firebaseDb.collection('heptabase_users').doc(AUTH_CONFIG.account);
 
     firestoreUnsubscribe = docRef.onSnapshot((docSnap) => {
+      const isInitial = !hasCompletedInitialCloudSync;
+      hasCompletedInitialCloudSync = true;
+
       if (!docSnap.exists) {
         console.log('[Firebase] 雲端尚未建立日誌紀錄，初次自動上傳本地資料...');
         syncDataToCloud(true);
@@ -416,62 +490,87 @@
       const remoteData = docSnap.data();
       if (!remoteData) return;
 
-      let remoteJournal = null;
-      let remoteKpi = null;
-
-      if (remoteData.journalDataJson) {
-        try { remoteJournal = JSON.parse(remoteData.journalDataJson); } catch (e) {}
-      } else if (remoteData.journalData) {
-        remoteJournal = remoteData.journalData;
-      }
-
-      if (remoteData.kpiYearsJson) {
-        try { remoteKpi = JSON.parse(remoteData.kpiYearsJson); } catch (e) {}
-      } else if (remoteData.kpiYears) {
-        remoteKpi = remoteData.kpiYears;
-      }
-
-      if (!remoteJournal) return;
-
-      const curJournalStr = localStorage.getItem(STORAGE_KEY) || JSON.stringify(state.journalData);
-      const newJournalStr = remoteData.journalDataJson || JSON.stringify(remoteJournal);
-      const curKpiStr = localStorage.getItem('heptabase_kpi_years') || JSON.stringify(state.kpiYears);
-      const newKpiStr = remoteData.kpiYearsJson || JSON.stringify(remoteKpi || []);
-
-      // If data is identical, return silently without touching UI or triggering writes
-      if (curJournalStr === newJournalStr && curKpiStr === newKpiStr) {
+      // 核心防護 1：如果是本分頁/本裝置自身送出的寫入回音，100% 忽略，絕不回彈干擾打字！
+      if (remoteData.lastClientId === CLIENT_ID) {
+        lastCloudSyncTimeStr = formatSyncClock();
+        updateCloudSyncUI(true);
         return;
       }
 
-      console.log('[Firebase] 收到遠端雲端資料更新，靜音同步至本地...');
+      // 核心防護 2：若使用者當前正在編輯區打字，暫存遠端資料，絕不中途打斷游標！
+      if (!isInitial && isUserCurrentlyTyping()) {
+        console.log('[Firebase] 偵測到使用者正在打字，暫緩遠端套用直至輸入完成...');
+        pendingRemoteData = remoteData;
+        return;
+      }
+
+      applyRemoteData(remoteData, isInitial);
+    }, (error) => {
+      console.error('[Firebase] Firestore onSnapshot 監聽中斷:', error);
+      updateCloudSyncUI(false, error.message);
+    });
+  }
+
+  function applyRemoteData(remoteData, isInitial = false) {
+    if (!remoteData) return;
+
+    let remoteJournal = null;
+    let remoteKpi = null;
+
+    if (remoteData.journalDataJson) {
+      try { remoteJournal = JSON.parse(remoteData.journalDataJson); } catch (e) {}
+    } else if (remoteData.journalData) {
+      remoteJournal = remoteData.journalData;
+    }
+
+    if (remoteData.kpiYearsJson) {
+      try { remoteKpi = JSON.parse(remoteData.kpiYearsJson); } catch (e) {}
+    } else if (remoteData.kpiYears) {
+      remoteKpi = remoteData.kpiYears;
+    }
+
+    if (!remoteJournal) return;
+
+    // 智慧合併：保留較新的單日紀錄，絕不因舊快取或剛輸入的文字被覆蓋
+    const { merged, localWonAnyDay } = mergeJournalData(state.journalData, remoteJournal);
+    const curJournalStr = JSON.stringify(state.journalData);
+    const mergedJournalStr = JSON.stringify(merged);
+    const curKpiStr = JSON.stringify(state.kpiYears);
+    const nextKpi = (remoteKpi && Array.isArray(remoteKpi) && remoteKpi.length > 0) ? remoteKpi : state.kpiYears;
+    const nextKpiStr = JSON.stringify(nextKpi);
+
+    lastCloudSyncTimeStr = formatSyncClock();
+    updateCloudSyncUI(true);
+
+    const hasLocalChangeFromMerge = (curJournalStr !== mergedJournalStr || curKpiStr !== nextKpiStr);
+
+    if (hasLocalChangeFromMerge) {
+      console.log('[Firebase] 收到雲端資料更新，已智慧合併同步至本地...');
       isRemoteUpdate = true;
       try {
-        state.journalData = remoteJournal;
-        if (remoteKpi && Array.isArray(remoteKpi) && remoteKpi.length > 0) {
-          state.kpiYears = remoteKpi;
-        }
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state.journalData));
-        localStorage.setItem('heptabase_kpi_years', JSON.stringify(state.kpiYears));
+        state.journalData = merged;
+        state.kpiYears = nextKpi;
+        localStorage.setItem(STORAGE_KEY, mergedJournalStr);
+        localStorage.setItem('heptabase_kpi_years', nextKpiStr);
 
         renderCalendar();
         renderRecentList();
         renderKpiTree();
         renderDateStrip();
-
-        // 核心保護：若使用者當前正在輸入任何欄位，絕不重新渲染編輯區，保證游標與打字 100% 順暢不中斷！
         if (!isUserCurrentlyTyping()) {
           renderJournalDay();
         }
-
-        // 靜音更新右上角狀態燈，絕不彈出干擾打字的 Toast 橫幅訊息
         updateSaveIndicator(true);
       } finally {
         isRemoteUpdate = false;
       }
-    }, (error) => {
-      console.error('[Firebase] Firestore onSnapshot 監聽中斷:', error);
-      updateCloudSyncUI(false, error.message);
-    });
+    }
+
+    // 若本地有比雲端更新的離線/剛編輯內容，合併後自動回傳雲端讓其他裝置也同步
+    if (localWonAnyDay || (isInitial && hasUnsavedLocalChanges)) {
+      console.log('[Firebase] 偵測到本地有較新的編輯內容，合併後回寫雲端...');
+      doSyncDataToCloud();
+    }
   }
 
   const debouncedCloudSync = debounce(() => {
@@ -480,6 +579,11 @@
 
   function syncDataToCloud(forceImmediate = false) {
     if (!firebaseDb || isRemoteUpdate) return;
+    if (!hasCompletedInitialCloudSync) {
+      // 尚未完成初次雲端拉取前，絕不盲目覆蓋雲端；標記待同步，待初次快照合併後自動上傳
+      hasUnsavedLocalChanges = true;
+      return;
+    }
     if (forceImmediate) {
       doSyncDataToCloud();
     } else {
@@ -488,16 +592,19 @@
   }
 
   async function doSyncDataToCloud() {
-    if (!firebaseDb || isRemoteUpdate) return;
+    if (!firebaseDb || isRemoteUpdate || !hasCompletedInitialCloudSync) return;
     try {
       const docRef = firebaseDb.collection('heptabase_users').doc(AUTH_CONFIG.account);
       await docRef.set({
+        lastClientId: CLIENT_ID,
         journalDataJson: JSON.stringify(state.journalData),
         kpiYearsJson: JSON.stringify(state.kpiYears),
         updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
         updatedAtIso: new Date().toISOString(),
         userAccount: AUTH_CONFIG.account
       }, { merge: true });
+      hasUnsavedLocalChanges = false;
+      lastCloudSyncTimeStr = formatSyncClock();
       updateCloudSyncUI(true);
     } catch (err) {
       console.error('[Firebase] 雲端寫入失敗:', err);
@@ -505,13 +612,37 @@
     }
   }
 
+  async function handleForceCloudSync() {
+    if (!firebaseDb) {
+      initFirebaseCloudSync();
+      showToast('正在嘗試重新連線至 Firebase 雲端...');
+      return;
+    }
+    try {
+      showToast('🔄 正在與雲端進行雙向合併同步...');
+      const docRef = firebaseDb.collection('heptabase_users').doc(AUTH_CONFIG.account);
+      const docSnap = await docRef.get({ source: 'server' });
+      hasCompletedInitialCloudSync = true;
+      if (docSnap.exists) {
+        applyRemoteData(docSnap.data(), false);
+      }
+      await doSyncDataToCloud();
+      showToast(`✅ 雲端雙向同步完成 (${lastCloudSyncTimeStr || formatSyncClock()})`);
+    } catch (err) {
+      console.error('[Firebase] 手動強制同步失敗:', err);
+      updateCloudSyncUI(false, err.message);
+      showToast('⚠️ 同步失敗：' + err.message);
+    }
+  }
+
   function updateCloudSyncUI(isConnected, errorMsg) {
+    const timeSuffix = lastCloudSyncTimeStr ? ` (${lastCloudSyncTimeStr})` : '';
     if (els.btnTopCloudSync) {
       if (isConnected) {
         els.btnTopCloudSync.classList.add('connected');
         if (els.cloudSyncIcon) els.cloudSyncIcon.textContent = '🟢';
         if (els.cloudSyncText) els.cloudSyncText.textContent = '雲端已同步';
-        els.btnTopCloudSync.title = 'Google Firebase 雲端連線正常，跨裝置日誌即時自動同步';
+        els.btnTopCloudSync.title = `Google Firebase 雲端連線正常，最後同步時間：${lastCloudSyncTimeStr || '已連線'}`;
       } else {
         els.btnTopCloudSync.classList.remove('connected');
         if (els.cloudSyncIcon) els.cloudSyncIcon.textContent = '☁️';
@@ -525,7 +656,7 @@
         els.cloudStatusBadge.style.background = 'rgba(16, 185, 129, 0.12)';
         els.cloudStatusBadge.style.color = '#10b981';
         els.cloudStatusBadgeDot.style.background = '#10b981';
-        els.cloudStatusBadgeText.textContent = '✅ 已成功連線至 Firestore，全自動即時同步中';
+        els.cloudStatusBadgeText.textContent = `✅ 已成功連線至 Firestore，即時同步中${timeSuffix}`;
         if (els.btnDisconnectCloud) els.btnDisconnectCloud.style.display = 'inline-block';
       } else {
         els.cloudStatusBadge.style.background = 'var(--bg-tertiary)';
@@ -566,6 +697,7 @@
   window.closeCloudSyncModal = closeCloudSyncModal;
   window.handleSaveCloudConfig = handleSaveCloudConfig;
   window.handleDisconnectCloud = handleDisconnectCloud;
+  window.handleForceCloudSync = handleForceCloudSync;
 
   function handleSaveCloudConfig() {
     const rawInput = els.firebaseConfigInput.value.trim();
@@ -1190,12 +1322,14 @@
     renderJournalDay();
   }
 
-  // Auto-resize reflection textarea based on typed content
+  // Auto-resize reflection textarea based on typed content smoothly without layout thrashing
   function autoResizeReflectionInput(textarea) {
     if (!textarea) return;
-    textarea.style.height = 'auto';
-    const scrollH = textarea.scrollHeight;
-    textarea.style.height = Math.max(72, scrollH) + 'px';
+    const minHeight = 72;
+    if (textarea.scrollHeight > textarea.clientHeight || !textarea.value) {
+      textarea.style.height = 'auto';
+      textarea.style.height = Math.max(minHeight, textarea.scrollHeight) + 'px';
+    }
   }
 
   // =========================================================
@@ -1294,7 +1428,7 @@
     });
 
     const saveReflectionDebounced = debounce(() => {
-      saveData();
+      saveTextData();
       updateSaveIndicator(true);
     }, 400);
 
@@ -1437,7 +1571,7 @@
     content.innerHTML = escapeHtml(blockData.content || '');
 
     const debouncedBlockSave = debounce(() => {
-      saveData();
+      saveTextData();
       updateSaveIndicator(true);
     }, 400);
 
@@ -1537,6 +1671,11 @@
 
   function setupBlockKeyboard(row, content, blockData) {
     content.addEventListener('keydown', (e) => {
+      // 核心修復：中文輸入法 (注音/拼音/倉頡) 組字確認 (按 Enter / 空白選字詞) 絕不攔截換行或轉換！
+      if (e.isComposing || e.keyCode === 229) {
+        return;
+      }
+
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         addNewBlockAfter(row);
@@ -1644,9 +1783,21 @@
     newContentEl.contentEditable = 'true';
     newContentEl.innerText = existingContentText;
 
+    const debouncedTransformBlockSave = debounce(() => {
+      saveTextData();
+      updateSaveIndicator(true);
+    }, 400);
+
     newContentEl.addEventListener('input', () => {
       blockData.content = newContentEl.innerText;
+      setSavingState();
+      debouncedTransformBlockSave();
+    });
+
+    newContentEl.addEventListener('blur', () => {
+      blockData.content = newContentEl.innerText;
       saveData();
+      updateSaveIndicator(true);
     });
 
     setupBlockKeyboard(row, newContentEl, blockData);
@@ -1984,6 +2135,16 @@
 
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') closeMenu();
+    });
+
+    document.addEventListener('focusout', () => {
+      setTimeout(() => {
+        if (!isUserCurrentlyTyping() && pendingRemoteData) {
+          const d = pendingRemoteData;
+          pendingRemoteData = null;
+          applyRemoteData(d);
+        }
+      }, 500);
     });
 
     window.addEventListener('scroll', () => {
@@ -2794,9 +2955,11 @@
       }
     });
 
-    // Save everything cleanly before page is closed or reloaded
+    // Save only if user actually made unsaved edits AND initial cloud sync already completed
     window.addEventListener('beforeunload', () => {
-      saveAllCurrentData(false);
+      if (hasUnsavedLocalChanges && hasCompletedInitialCloudSync) {
+        saveAllCurrentData(false);
+      }
     });
 
     els.spaceNameDisplay.addEventListener('click', () => {
