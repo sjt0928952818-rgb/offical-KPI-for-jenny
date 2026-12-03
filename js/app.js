@@ -430,7 +430,18 @@
     return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
   }
 
-  // 智慧逐日合併：依每日 lastModified 時間戳保留較新版本，避免多台電腦互蓋不同日期資料
+  function isDayEmpty(day) {
+    if (!day || day.isSampleData) return true;
+    const hasBlocks = Array.isArray(day.blocks) && day.blocks.some(b => (b.content || '').trim().length > 0);
+    const r = day.reflection || {};
+    const hasRef = ((r.affirmation || '').trim().length > 0) ||
+                   ((r.gratitude || '').trim().length > 0) ||
+                   ((r.learning || '').trim().length > 0);
+    const hasTags = Array.isArray(day.tags) && day.tags.length > 0;
+    return !hasBlocks && !hasRef && !hasTags;
+  }
+
+  // 智慧逐日合併：依每日 lastModified 時間戳保留較新版本，且絕不讓「空白頁面」覆蓋「有內容的日誌」
   function mergeJournalData(localData, remoteData) {
     const merged = Object.assign({}, remoteData || {});
     let localWonAnyDay = false;
@@ -440,8 +451,22 @@
       if (!localDay || localDay.isSampleData) return;
 
       const remoteDay = merged[dateKey];
-      if (!remoteDay || remoteDay.isSampleData) {
-        // 僅本地有此日紀錄且為真實編輯，保留之
+      const localEmpty = isDayEmpty(localDay);
+      const remoteEmpty = isDayEmpty(remoteDay);
+
+      // 若本地該日有內容，但雲端是空白或不存在，一律保留本地內容（即使雲端空白頁時間較新）
+      if (!localEmpty && remoteEmpty) {
+        merged[dateKey] = localDay;
+        localWonAnyDay = true;
+        return;
+      }
+
+      // 若本地該日是空白但雲端有內容，絕不覆蓋雲端
+      if (localEmpty && !remoteEmpty) {
+        return;
+      }
+
+      if (!remoteDay) {
         if (localDay.lastModified) {
           merged[dateKey] = localDay;
           localWonAnyDay = true;
@@ -570,6 +595,8 @@
     if (localWonAnyDay || (isInitial && hasUnsavedLocalChanges)) {
       console.log('[Firebase] 偵測到本地有較新的編輯內容，合併後回寫雲端...');
       doSyncDataToCloud();
+    } else if (isInitial) {
+      maybeCreateDailyAutoSnapshot();
     }
   }
 
@@ -606,9 +633,205 @@
       hasUnsavedLocalChanges = false;
       lastCloudSyncTimeStr = formatSyncClock();
       updateCloudSyncUI(true);
+      maybeCreateDailyAutoSnapshot();
     } catch (err) {
       console.error('[Firebase] 雲端寫入失敗:', err);
       updateCloudSyncUI(false, err.message);
+    }
+  }
+
+  // =========================================================
+  // CLOUD HISTORY TIME MACHINE (每日自動雲端快照 + 一鍵還原)
+  // =========================================================
+  const DAILY_SNAPSHOT_KEY = 'heptabase_last_cloud_snapshot_date';
+
+  function countNonEmptyDays(journalObj) {
+    if (!journalObj || typeof journalObj !== 'object') return 0;
+    return Object.keys(journalObj).filter(k => !isDayEmpty(journalObj[k])).length;
+  }
+
+  async function createCloudBackupSnapshot(snapshotId, label) {
+    if (!firebaseDb) return false;
+    const daysCount = countNonEmptyDays(state.journalData);
+    if (daysCount === 0) return false;
+
+    const backupsRef = firebaseDb.collection('heptabase_users').doc(AUTH_CONFIG.account).collection('backups');
+    const nowIso = new Date().toISOString();
+    await backupsRef.doc(snapshotId).set({
+      snapshotId: snapshotId,
+      label: label || '自動備份',
+      createdAtIso: nowIso,
+      daysCount: daysCount,
+      clientId: CLIENT_ID,
+      journalDataJson: JSON.stringify(state.journalData),
+      kpiYearsJson: JSON.stringify(state.kpiYears)
+    });
+
+    // 自動清理超過 14 份的舊快照，保持雲端輕量
+    try {
+      const snap = await backupsRef.get();
+      if (snap.size > 14) {
+        const docs = snap.docs
+          .map(d => ({ id: d.id, iso: (d.data() && d.data().createdAtIso) || '' }))
+          .sort((a, b) => b.iso.localeCompare(a.iso));
+        const toDelete = docs.slice(14);
+        for (const item of toDelete) {
+          await backupsRef.doc(item.id).delete();
+        }
+      }
+    } catch (pruneErr) {
+      console.warn('[Firebase] 清理舊快照時發生警告:', pruneErr);
+    }
+    return true;
+  }
+
+  async function maybeCreateDailyAutoSnapshot() {
+    if (!firebaseDb || !hasCompletedInitialCloudSync) return;
+    const today = getTodayString();
+    if (localStorage.getItem(DAILY_SNAPSHOT_KEY) === today) return;
+    try {
+      const ok = await createCloudBackupSnapshot(`daily_${today}`, `每日自動快照 (${today})`);
+      if (ok) {
+        localStorage.setItem(DAILY_SNAPSHOT_KEY, today);
+        console.log('[Firebase] 已建立今日雲端自動快照:', today);
+      }
+    } catch (err) {
+      console.warn('[Firebase] 建立每日自動快照失敗:', err);
+    }
+  }
+
+  async function handleCreateManualSnapshot() {
+    if (!firebaseDb) {
+      showToast('⚠️ 尚未連線至 Firebase 雲端');
+      return;
+    }
+    try {
+      const now = new Date();
+      const stamp = `${getTodayString()}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+      const displayTime = `${getTodayString()} ${formatSyncClock()}`;
+      showToast('📸 正在建立雲端歷史快照...');
+      await createCloudBackupSnapshot(`manual_${stamp}`, `手動快照 (${displayTime})`);
+      showToast('✅ 雲端快照已建立！');
+      loadCloudBackupsList();
+    } catch (err) {
+      console.error('[Firebase] 建立手動快照失敗:', err);
+      showToast('⚠️ 建立快照失敗：' + err.message);
+    }
+  }
+
+  async function loadCloudBackupsList() {
+    const listEl = document.getElementById('cloud-backups-list');
+    if (!listEl) return;
+    if (!firebaseDb) {
+      listEl.innerHTML = '<div style="padding:8px; text-align:center;">尚未連線至 Firebase 雲端</div>';
+      return;
+    }
+
+    listEl.innerHTML = '<div style="padding:8px; text-align:center;">載入雲端歷史快照中...</div>';
+    try {
+      const backupsRef = firebaseDb.collection('heptabase_users').doc(AUTH_CONFIG.account).collection('backups');
+      const snap = await backupsRef.get({ source: 'server' });
+      if (snap.empty) {
+        listEl.innerHTML = '<div style="padding:8px; text-align:center;">目前尚無歷史快照。可點擊上方「📸 立即建立快照」立即留存第一份備份！</div>';
+        return;
+      }
+
+      const items = snap.docs
+        .map(d => Object.assign({ id: d.id }, d.data()))
+        .sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''));
+
+      listEl.innerHTML = '';
+      items.forEach(item => {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex; justify-content:space-between; align-items:center; gap:8px; padding:6px 8px; border-bottom:1px solid var(--border-color);';
+
+        let timeText = item.createdAtIso || item.id;
+        try {
+          if (item.createdAtIso) {
+            const dt = new Date(item.createdAtIso);
+            timeText = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')} ${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+          }
+        } catch (e) {}
+
+        const info = document.createElement('div');
+        info.style.cssText = 'display:flex; flex-direction:column; gap:2px; min-width:0;';
+        info.innerHTML = `
+          <span style="font-weight:600; color:var(--text-primary); font-size:12px;">${escapeHtml(item.label || item.id)}</span>
+          <span style="font-size:11px; color:var(--text-muted);">${escapeHtml(timeText)} · 共 ${item.daysCount || '?'} 天有效日誌</span>
+        `;
+
+        const btnRestore = document.createElement('button');
+        btnRestore.type = 'button';
+        btnRestore.textContent = '↩️ 還原';
+        btnRestore.style.cssText = 'padding:4px 10px; border:1px solid #f59e0b; color:#d97706; background:transparent; border-radius:5px; cursor:pointer; font-size:11.5px; font-weight:600; flex-shrink:0;';
+        btnRestore.addEventListener('click', () => {
+          handleRestoreCloudBackup(item.id, item.label || timeText);
+        });
+
+        row.appendChild(info);
+        row.appendChild(btnRestore);
+        listEl.appendChild(row);
+      });
+    } catch (err) {
+      console.error('[Firebase] 讀取雲端快照列表失敗:', err);
+      listEl.innerHTML = `<div style="padding:8px; color:#ef4444;">載入失敗：${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function handleRestoreCloudBackup(snapshotId, labelText) {
+    if (!firebaseDb) return;
+    const confirmed = confirm(
+      `確定要還原至雲端歷史快照「${labelText}」嗎？\n\n` +
+      `💡 安心提示：還原前系統會自動先將您「目前的狀態」另存一份快照，萬一後悔隨時可以再還原回來！`
+    );
+    if (!confirmed) return;
+
+    try {
+      showToast('🕰️ 正在先備份目前狀態並還原快照...');
+      const now = new Date();
+      const preStamp = `${getTodayString()}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+      await createCloudBackupSnapshot(`pre_restore_${preStamp}`, `還原前自動備份 (${formatSyncClock()})`);
+
+      const docSnap = await firebaseDb.collection('heptabase_users').doc(AUTH_CONFIG.account).collection('backups').doc(snapshotId).get({ source: 'server' });
+      if (!docSnap.exists) {
+        showToast('⚠️ 找不到此歷史快照');
+        return;
+      }
+
+      const data = docSnap.data();
+      const restoredJournal = data.journalDataJson ? JSON.parse(data.journalDataJson) : null;
+      const restoredKpi = data.kpiYearsJson ? JSON.parse(data.kpiYearsJson) : null;
+      if (!restoredJournal) {
+        showToast('⚠️ 快照資料格式異常，無法還原');
+        return;
+      }
+
+      isRemoteUpdate = true;
+      try {
+        state.journalData = restoredJournal;
+        if (restoredKpi && Array.isArray(restoredKpi) && restoredKpi.length > 0) {
+          state.kpiYears = restoredKpi;
+        }
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state.journalData));
+        localStorage.setItem('heptabase_kpi_years', JSON.stringify(state.kpiYears));
+
+        renderCalendar();
+        renderRecentList();
+        renderKpiTree();
+        renderDateStrip();
+        renderJournalDay();
+        updateSaveIndicator(true);
+      } finally {
+        isRemoteUpdate = false;
+      }
+
+      hasCompletedInitialCloudSync = true;
+      await doSyncDataToCloud();
+      loadCloudBackupsList();
+      showToast(`✅ 已成功還原至「${labelText}」並同步至雲端！`);
+    } catch (err) {
+      console.error('[Firebase] 還原雲端快照失敗:', err);
+      showToast('⚠️ 還原失敗：' + err.message);
     }
   }
 
@@ -627,6 +850,7 @@
         applyRemoteData(docSnap.data(), false);
       }
       await doSyncDataToCloud();
+      loadCloudBackupsList();
       showToast(`✅ 雲端雙向同步完成 (${lastCloudSyncTimeStr || formatSyncClock()})`);
     } catch (err) {
       console.error('[Firebase] 手動強制同步失敗:', err);
@@ -682,6 +906,7 @@
       modal.classList.add('active');
       modal.style.display = 'flex';
     }
+    loadCloudBackupsList();
   }
 
   function closeCloudSyncModal() {
@@ -698,6 +923,9 @@
   window.handleSaveCloudConfig = handleSaveCloudConfig;
   window.handleDisconnectCloud = handleDisconnectCloud;
   window.handleForceCloudSync = handleForceCloudSync;
+  window.handleCreateManualSnapshot = handleCreateManualSnapshot;
+  window.loadCloudBackupsList = loadCloudBackupsList;
+  window.handleRestoreCloudBackup = handleRestoreCloudBackup;
 
   function handleSaveCloudConfig() {
     const rawInput = els.firebaseConfigInput.value.trim();
