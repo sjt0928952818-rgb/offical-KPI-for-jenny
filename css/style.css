@@ -1958,3 +1958,41 @@ body {
   color: var(--accent);
   background: var(--accent-light);
 }
+
+/* Toggle Completed Monthly Goals inside a Year KPI Card */
+.btn-toggle-completed-months {
+  width: 100%;
+  margin: 4px 0;
+  padding: 5px 8px;
+  background: var(--bg-primary);
+  border: 1px dashed rgba(16, 185, 129, 0.45);
+  border-radius: var(--radius-sm);
+  color: #059669;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: center;
+  transition: all 0.15s ease;
+}
+
+.btn-toggle-completed-months:hover {
+  background: rgba(16, 185, 129, 0.1);
+  border-color: #10b981;
+}
+
+.btn-undo-month {
+  background: transparent;
+  border: 1px solid rgba(59, 130, 246, 0.4);
+  color: #2563eb;
+  border-radius: 4px;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s ease;
+}
+
+.btn-undo-month:hover {
+  background: rgba(59, 130, 246, 0.12);
+  border-color: #2563eb;
+}
