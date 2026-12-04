@@ -82,7 +82,10 @@
     journalData: {}, // { 'YYYY-MM-DD': { blocks: [...], reflection: { affirmation, gratitude, learning }, tags: [] } }
     kpiYears: JSON.parse(localStorage.getItem('heptabase_kpi_years')) || defaultKpiData,
     activeBlock: null,
-    menuSearchQuery: ''
+    menuSearchQuery: '',
+    kpiReportSortOrder: localStorage.getItem('heptabase_kpi_report_sort') || 'asc', // 'asc' = 由舊到新, 'desc' = 由新到舊
+    activeSearchKeyword: '',
+    hideCompletedKpis: localStorage.getItem('heptabase_hide_completed_kpis') === 'true'
   };
 
   // --- Date Helpers ---
@@ -1261,6 +1264,16 @@
   // =========================================================
   // KPI HIERARCHY TREE
   // =========================================================
+  function isYearKpiCompleted(kpi) {
+    if (!kpi) return false;
+    if (kpi.completed === true) return true;
+    const goals = kpi.monthlyGoals || [];
+    if (goals.length > 0) {
+      return goals.every(m => m.completed);
+    }
+    return false;
+  }
+
   function renderKpiTree() {
     if (!els.kpiYearList) return;
     if (!state.kpiYears || state.kpiYears.length === 0) {
@@ -1269,32 +1282,45 @@
     }
 
     let html = '';
+    let completedYearCount = 0;
+
     state.kpiYears.forEach((kpi, kpiIdx) => {
       const totalGoals = kpi.monthlyGoals.length;
       const completedGoals = kpi.monthlyGoals.filter(m => m.completed).length;
-      const progressPercent = totalGoals > 0 ? Math.round((completedGoals / totalGoals) * 100) : 0;
+      const isYearDone = isYearKpiCompleted(kpi);
+      if (isYearDone) completedYearCount++;
+
+      // 若已開啟「隱藏已完成年度目標」，跳過已完成的年度 KPI
+      if (state.hideCompletedKpis && isYearDone) {
+        return;
+      }
+
+      const progressPercent = isYearDone && totalGoals === 0
+        ? 100
+        : (totalGoals > 0 ? Math.round((completedGoals / totalGoals) * 100) : 0);
 
       html += `
-        <div class="kpi-year-card open" data-kpi-id="${kpi.id}" data-idx="${kpiIdx}">
+        <div class="kpi-year-card open ${isYearDone ? 'kpi-completed' : ''}" data-kpi-id="${kpi.id}" data-idx="${kpiIdx}">
           <div class="kpi-year-header">
             <div class="kpi-year-title-box" title="點擊展開/收合月目標">
               <span class="kpi-year-toggle">▶</span>
-              <span class="kpi-year-name">${escapeHtml(kpi.title)}</span>
+              <span class="kpi-year-name">${isYearDone ? '✅ ' : ''}${escapeHtml(kpi.title)}</span>
             </div>
             <div class="kpi-year-actions">
               <span class="kpi-badge-tag">${escapeHtml(kpi.year || '年度')}</span>
+              <button class="btn-kpi-action btn-kpi-toggle-done" title="${isYearDone ? '標記為進行中' : '標記此年度目標為已完成'}" data-kpi-idx="${kpiIdx}">${isYearDone ? '↩️' : '✅'}</button>
               <button class="btn-kpi-action btn-kpi-edit" title="修改年度 KPI 名稱" data-kpi-idx="${kpiIdx}">✏️</button>
               <button class="btn-kpi-action btn-kpi-delete" title="刪除此年度 KPI (年誌工作)" data-kpi-idx="${kpiIdx}">🗑️</button>
             </div>
           </div>
 
           <div class="kpi-progress-bar-bg" title="達成率 ${progressPercent}%">
-            <div class="kpi-progress-bar-fill" style="width: ${progressPercent}%;"></div>
+            <div class="kpi-progress-bar-fill" style="width: ${progressPercent}%;${isYearDone ? 'background:#10b981;' : ''}"></div>
           </div>
           
           <div class="kpi-year-meta">
-            <span>月目標：${completedGoals} / ${totalGoals} 完成</span>
-            <span style="font-weight: 600; color: var(--accent);">${progressPercent}%</span>
+            <span>${totalGoals > 0 ? `月目標：${completedGoals} / ${totalGoals} 完成` : (isYearDone ? '年度目標已完成' : '年度直屬目標')}</span>
+            <span style="font-weight: 600; color: ${isYearDone ? '#10b981' : 'var(--accent)'};">${progressPercent}%</span>
           </div>
 
           <div class="kpi-months-list">
@@ -1326,6 +1352,19 @@
         </div>
       `;
     });
+
+    if (completedYearCount > 0) {
+      if (!html) {
+        html = `<div style="font-size:12px;color:var(--text-muted);padding:10px 8px;text-align:center;">所有年度目標皆已完成 🎉</div>`;
+      }
+      html += `
+        <button type="button" class="btn-toggle-completed-kpi" id="btn-toggle-completed-kpi">
+          ${state.hideCompletedKpis
+            ? `<span>👁️ 顯示已完成的年度目標 (${completedYearCount})</span>`
+            : `<span>🙈 隱藏已完成的年度目標 (${completedYearCount})</span>`}
+        </button>
+      `;
+    }
 
     els.kpiYearList.innerHTML = html;
     setupKpiTreeListeners();
@@ -1382,6 +1421,38 @@
       });
     });
 
+    document.getElementById('btn-toggle-completed-kpi')?.addEventListener('click', () => {
+      state.hideCompletedKpis = !state.hideCompletedKpis;
+      localStorage.setItem('heptabase_hide_completed_kpis', state.hideCompletedKpis ? 'true' : 'false');
+      renderKpiTree();
+      showToast(state.hideCompletedKpis ? '已隱藏已完成的年度目標' : '已顯示所有已完成的年度目標');
+    });
+
+    document.querySelectorAll('.btn-kpi-toggle-done').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const kpiIdx = parseInt(btn.getAttribute('data-kpi-idx'), 10);
+        const kpi = state.kpiYears[kpiIdx];
+        if (!kpi) return;
+        const currentlyDone = isYearKpiCompleted(kpi);
+        if (currentlyDone) {
+          kpi.completed = false;
+          if (kpi.monthlyGoals && kpi.monthlyGoals.length > 0 && kpi.monthlyGoals.every(m => m.completed)) {
+            kpi.monthlyGoals.forEach(m => { m.completed = false; });
+          }
+          saveData();
+          showToast(`已將「${kpi.title}」設為進行中`);
+        } else {
+          kpi.completed = true;
+          if (kpi.monthlyGoals && kpi.monthlyGoals.length > 0) {
+            kpi.monthlyGoals.forEach(m => { m.completed = true; });
+          }
+          saveData();
+          showToast(`已標記「${kpi.title}」為已完成！`);
+        }
+      });
+    });
+
     document.querySelectorAll('.btn-kpi-edit').forEach(btn => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -1405,7 +1476,7 @@
           const removedId = kpi.id;
           state.kpiYears.splice(kpiIdx, 1);
 
-          Object.keys(state.journalData).forEach(dateKey => {
+          Object.keys(state.journalData).sort().forEach(dateKey => {
             const day = state.journalData[dateKey];
             if (day.blocks) {
               day.blocks.forEach(b => {
@@ -1609,28 +1680,31 @@
           </div>
           <div class="daily-reflection-grid">
             <!-- 1. 肯定 -->
-            <div class="reflection-card">
+            <div class="reflection-card ${state.activeSearchKeyword && (dayData.reflection.affirmation || '').toLowerCase().includes(state.activeSearchKeyword.toLowerCase()) ? 'search-match' : ''}">
               <div class="reflection-card-title card-affirmation">
                 <span>🌟</span>
                 <span>1. 肯定 (Affirmation)</span>
+                ${state.activeSearchKeyword && (dayData.reflection.affirmation || '').toLowerCase().includes(state.activeSearchKeyword.toLowerCase()) ? `<span class="search-inline-highlight" style="margin-left:auto;font-size:11px;">🔍 ${escapeHtml(state.activeSearchKeyword)}</span>` : ''}
               </div>
               <textarea class="reflection-input" data-field="affirmation" placeholder="寫下今天值得肯定自己的一件事...">${escapeHtml(dayData.reflection.affirmation || '')}</textarea>
             </div>
 
             <!-- 2. 感謝 -->
-            <div class="reflection-card">
+            <div class="reflection-card ${state.activeSearchKeyword && (dayData.reflection.gratitude || '').toLowerCase().includes(state.activeSearchKeyword.toLowerCase()) ? 'search-match' : ''}">
               <div class="reflection-card-title card-gratitude">
                 <span>🙏</span>
                 <span>2. 感謝 (Gratitude)</span>
+                ${state.activeSearchKeyword && (dayData.reflection.gratitude || '').toLowerCase().includes(state.activeSearchKeyword.toLowerCase()) ? `<span class="search-inline-highlight" style="margin-left:auto;font-size:11px;">🔍 ${escapeHtml(state.activeSearchKeyword)}</span>` : ''}
               </div>
               <textarea class="reflection-input" data-field="gratitude" placeholder="寫下今天由衷感謝的人事物...">${escapeHtml(dayData.reflection.gratitude || '')}</textarea>
             </div>
 
             <!-- 3. 學習(反省) -->
-            <div class="reflection-card">
+            <div class="reflection-card ${state.activeSearchKeyword && (dayData.reflection.learning || '').toLowerCase().includes(state.activeSearchKeyword.toLowerCase()) ? 'search-match' : ''}">
               <div class="reflection-card-title card-learning">
                 <span>💡</span>
                 <span>3. 學習 (反省)</span>
+                ${state.activeSearchKeyword && (dayData.reflection.learning || '').toLowerCase().includes(state.activeSearchKeyword.toLowerCase()) ? `<span class="search-inline-highlight" style="margin-left:auto;font-size:11px;">🔍 ${escapeHtml(state.activeSearchKeyword)}</span>` : ''}
               </div>
               <textarea class="reflection-input" data-field="learning" placeholder="寫下今天的心得學習或改進反省...">${escapeHtml(dayData.reflection.learning || '')}</textarea>
             </div>
@@ -1796,7 +1870,10 @@
     const content = document.createElement('div');
     content.className = 'block-content';
     content.contentEditable = 'true';
-    content.innerHTML = escapeHtml(blockData.content || '');
+    const safeBlockHtml = escapeHtml(blockData.content || '');
+    content.innerHTML = state.activeSearchKeyword
+      ? highlightInlineKeyword(safeBlockHtml, state.activeSearchKeyword)
+      : safeBlockHtml;
 
     const debouncedBlockSave = debounce(() => {
       saveTextData();
@@ -2534,7 +2611,7 @@
     const { startDate, endDate, filenameSuffix } = range;
     const linkedDaysMap = {};
 
-    Object.keys(state.journalData).forEach(dateKey => {
+    Object.keys(state.journalData).sort().forEach(dateKey => {
       if (startDate && dateKey < startDate) return;
       if (endDate && dateKey > endDate) return;
 
@@ -2734,8 +2811,12 @@
     });
 
     const linkedDaysMap = {};
+    const sortedDateKeys = Object.keys(state.journalData).sort();
+    if (state.kpiReportSortOrder === 'desc') {
+      sortedDateKeys.reverse();
+    }
 
-    Object.keys(state.journalData).forEach(dateKey => {
+    sortedDateKeys.forEach(dateKey => {
       const day = state.journalData[dateKey];
       if (day.blocks) {
         day.blocks.forEach(b => {
@@ -2751,6 +2832,7 @@
     });
 
     const monthPercent = totalMonthlyGoals > 0 ? Math.round((completedMonthlyGoals / totalMonthlyGoals) * 100) : 0;
+    const isDesc = state.kpiReportSortOrder === 'desc';
 
     let bodyHtml = `
       <div class="report-summary-cards">
@@ -2768,11 +2850,16 @@
         </div>
       </div>
 
-      <div class="report-section-title">
+      <div class="report-section-title" style="flex-wrap:wrap; gap:8px;">
         <span>📑 年度 KPI ➔ 月誌目標 ➔ 日誌執行回溯總表</span>
-        <button class="btn-excel-export" id="btn-inner-export-excel" style="font-size:11.5px; padding:3px 8px;">
-          📥 點此匯出 Excel
-        </button>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <button class="btn-kpi-sort" id="btn-kpi-report-sort" title="點擊切換日期排序方向">
+            ${isDesc ? '📅 日期：由新到舊 ⬇' : '📅 日期：由舊到新 ⬆'}
+          </button>
+          <button class="btn-excel-export" id="btn-inner-export-excel" style="font-size:11.5px; padding:3px 8px;">
+            📥 點此匯出 Excel
+          </button>
+        </div>
       </div>
       <div class="trace-tree">
     `;
@@ -2819,7 +2906,7 @@
                   <span style="font-weight:600;color:var(--text-primary);margin-right:8px;">📌 ${t.date} 日誌：</span>
                   <span>${escapeHtml(taskText)}</span>
                 </div>
-                <span style="font-size:11px; color:${isDone ? '#10b981' : '#f59e0b'};">
+                <span style="font-size:11px; color:${isDone ? '#10b981' : '#f59e0b'}; white-space:nowrap; flex-shrink:0; margin-left:12px;">
                   ${isDone ? '● 已完成' : '○ 進行中'}
                 </span>
               </div>
@@ -2848,7 +2935,7 @@
                 <span style="font-weight:600;margin-right:8px;">📌 ${t.date}：</span>
                 <span>${escapeHtml(t.block.content || '')}</span>
               </div>
-              <span style="font-size:11px; color:${t.block.checked ? '#10b981' : '#f59e0b'};">
+              <span style="font-size:11px; color:${t.block.checked ? '#10b981' : '#f59e0b'}; white-space:nowrap; flex-shrink:0; margin-left:12px;">
                 ${t.block.checked ? '● 已完成' : '○ 進行中'}
               </span>
             </div>
@@ -2861,6 +2948,11 @@
 
     els.kpiReportContent.innerHTML = bodyHtml;
     document.getElementById('btn-inner-export-excel')?.addEventListener('click', exportKpiToExcel);
+    document.getElementById('btn-kpi-report-sort')?.addEventListener('click', () => {
+      state.kpiReportSortOrder = state.kpiReportSortOrder === 'asc' ? 'desc' : 'asc';
+      localStorage.setItem('heptabase_kpi_report_sort', state.kpiReportSortOrder);
+      openKpiReportModal(targetKpiId);
+    });
     els.modalKpiReport.classList.add('active');
   }
 
@@ -2890,12 +2982,25 @@
     return safeHtml.replace(regex, '<span class="search-highlight">$1</span>');
   }
 
-  // --- Search Input in Sidebar (即時於搜尋框下方展開結果並支援點擊跳轉) ---
+  function highlightInlineKeyword(safeHtml, query) {
+    if (!query) return safeHtml;
+    const escapedQ = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(`(${escapedQ})`, 'gi');
+    return safeHtml.replace(regex, '<mark class="search-inline-highlight">$1</mark>');
+  }
+
+  // --- Search Input in Sidebar (即時於搜尋框下方展開結果並支援點擊跳轉＋內文反黃) ---
   function setupSearch() {
     function clearSearch() {
       els.searchInput.value = '';
       if (els.btnClearSearch) els.btnClearSearch.style.display = 'none';
       if (els.searchResultsBox) els.searchResultsBox.style.display = 'none';
+      if (state.activeSearchKeyword) {
+        state.activeSearchKeyword = '';
+        if (!isUserCurrentlyTyping()) {
+          renderJournalDay();
+        }
+      }
     }
 
     if (els.btnClearSearch) {
@@ -2906,10 +3011,16 @@
     }
 
     els.searchInput.addEventListener('input', debounce((e) => {
-      const q = e.target.value.trim().toLowerCase();
+      const rawQ = e.target.value.trim();
+      const q = rawQ.toLowerCase();
       if (!q) {
         clearSearch();
         return;
+      }
+
+      state.activeSearchKeyword = rawQ;
+      if (!isUserCurrentlyTyping()) {
+        renderJournalDay();
       }
 
       if (els.btnClearSearch) els.btnClearSearch.style.display = 'block';
@@ -3015,10 +3126,18 @@
         els.searchResultsList.querySelectorAll('.search-result-item').forEach(el => {
           el.addEventListener('click', () => {
             const date = el.getAttribute('data-date');
+            state.activeSearchKeyword = rawQ;
             selectDate(date);
 
             els.searchResultsList.querySelectorAll('.search-result-item').forEach(i => i.classList.remove('active'));
             el.classList.add('active');
+
+            setTimeout(() => {
+              const firstMark = document.querySelector('#journal-content-box .search-inline-highlight');
+              if (firstMark) {
+                firstMark.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              }
+            }, 60);
 
             const info = formatDisplayDate(date);
             showToast(`已跳轉至 ${info.title} 日誌`);
