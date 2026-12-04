@@ -85,7 +85,8 @@
     menuSearchQuery: '',
     kpiReportSortOrder: localStorage.getItem('heptabase_kpi_report_sort') || 'asc', // 'asc' = 由舊到新, 'desc' = 由新到舊
     activeSearchKeyword: '',
-    hideCompletedKpis: localStorage.getItem('heptabase_hide_completed_kpis') === 'true'
+    hideCompletedKpis: localStorage.getItem('heptabase_hide_completed_kpis') === 'true',
+    hiddenCompletedMonthsMap: JSON.parse(localStorage.getItem('heptabase_hidden_completed_months') || '{}')
   };
 
   // --- Date Helpers ---
@@ -1299,6 +1300,14 @@
         ? 100
         : (totalGoals > 0 ? Math.round((completedGoals / totalGoals) * 100) : 0);
 
+      const isHidingCompletedMonths = totalGoals > 0 && !!state.hiddenCompletedMonthsMap[kpi.id];
+      const toggleBtnTitle = totalGoals > 0
+        ? (isHidingCompletedMonths ? `顯示已完成的月目標 (${completedGoals})` : `隱藏已完成的月目標 (${completedGoals})，縮短列表`)
+        : (isYearDone ? '回復此年度目標為進行中' : '標記此年度目標為已完成');
+      const toggleBtnIcon = totalGoals > 0
+        ? (isHidingCompletedMonths ? '👁️' : '✅')
+        : (isYearDone ? '↩️' : '✅');
+
       html += `
         <div class="kpi-year-card open ${isYearDone ? 'kpi-completed' : ''}" data-kpi-id="${kpi.id}" data-idx="${kpiIdx}">
           <div class="kpi-year-header">
@@ -1308,7 +1317,7 @@
             </div>
             <div class="kpi-year-actions">
               <span class="kpi-badge-tag">${escapeHtml(kpi.year || '年度')}</span>
-              <button class="btn-kpi-action btn-kpi-toggle-done" title="${isYearDone ? '標記為進行中' : '標記此年度目標為已完成'}" data-kpi-idx="${kpiIdx}">${isYearDone ? '↩️' : '✅'}</button>
+              <button class="btn-kpi-action btn-kpi-toggle-done" title="${toggleBtnTitle}" data-kpi-idx="${kpiIdx}">${toggleBtnIcon}</button>
               <button class="btn-kpi-action btn-kpi-edit" title="修改年度 KPI 名稱" data-kpi-idx="${kpiIdx}">✏️</button>
               <button class="btn-kpi-action btn-kpi-delete" title="刪除此年度 KPI (年誌工作)" data-kpi-idx="${kpiIdx}">🗑️</button>
             </div>
@@ -1327,24 +1336,41 @@
       `;
 
       kpi.monthlyGoals.forEach((mg, mgIdx) => {
+        // 若此年誌已啟用「隱藏已完成月目標」，跳過已完成的項目以縮短檢視長度
+        if (isHidingCompletedMonths && mg.completed) {
+          return;
+        }
+
         const monthLabel = mg.month ? mg.month.split('-')[1] + '月' : '本月';
         const isRolled = mg.rolledOver ? '<span style="color:#f59e0b;font-size:10px;">(展延)</span>' : '';
 
         html += `
           <div class="kpi-month-item ${mg.completed ? 'completed' : ''}" data-mg-id="${mg.id}">
-            <input type="checkbox" class="kpi-month-check" ${mg.completed ? 'checked' : ''} title="標記完成">
+            <input type="checkbox" class="kpi-month-check" ${mg.completed ? 'checked' : ''} title="${mg.completed ? '取消勾選以回復為尚未完成' : '標記完成'}">
             <div class="kpi-month-content" title="點擊修改此月目標內容或月份" data-kpi-idx="${kpiIdx}" data-mg-idx="${mgIdx}">
               <span class="kpi-month-badge">${monthLabel}</span>
               <span class="kpi-month-text">${escapeHtml(mg.title)} ${isRolled}</span>
             </div>
             <div class="kpi-month-actions">
               <button class="project-tab-action-btn btn-edit-month" title="修改月目標內容與月份" data-kpi-idx="${kpiIdx}" data-mg-idx="${mgIdx}">✏️</button>
-              ${!mg.completed ? `<button class="btn-rollover-month" title="未完成：一鍵展延至下月繼續完成" data-kpi-idx="${kpiIdx}" data-mg-idx="${mgIdx}">↪ 展延</button>` : ''}
+              ${mg.completed
+                ? `<button class="btn-undo-month" title="回復成尚未完成" data-kpi-idx="${kpiIdx}" data-mg-idx="${mgIdx}">↩ 未完成</button>`
+                : `<button class="btn-rollover-month" title="未完成：一鍵展延至下月繼續完成" data-kpi-idx="${kpiIdx}" data-mg-idx="${mgIdx}">↪ 展延</button>`}
               <button class="project-tab-action-btn btn-del-month" title="刪除此月目標" data-kpi-idx="${kpiIdx}" data-mg-idx="${mgIdx}">✕</button>
             </div>
           </div>
         `;
       });
+
+      if (completedGoals > 0) {
+        html += `
+          <button type="button" class="btn-toggle-completed-months" data-kpi-id="${kpi.id}">
+            ${isHidingCompletedMonths
+              ? `👁️ 檢視已完成的月目標 (${completedGoals})`
+              : `🙈 隱藏已完成的月目標 (${completedGoals})`}
+          </button>
+        `;
+      }
 
       html += `
             <button class="btn-add-month-goal" data-kpi-idx="${kpiIdx}">+ 新增月誌工作目標</button>
@@ -1428,28 +1454,63 @@
       showToast(state.hideCompletedKpis ? '已隱藏已完成的年度目標' : '已顯示所有已完成的年度目標');
     });
 
+    function toggleHiddenCompletedMonths(kpiId, kpiTitle) {
+      const nextHidden = !state.hiddenCompletedMonthsMap[kpiId];
+      state.hiddenCompletedMonthsMap[kpiId] = nextHidden;
+      localStorage.setItem('heptabase_hidden_completed_months', JSON.stringify(state.hiddenCompletedMonthsMap));
+      renderKpiTree();
+      showToast(nextHidden
+        ? `已隱藏「${kpiTitle}」中已完成的月目標`
+        : `已顯示「${kpiTitle}」所有已完成的月目標`);
+    }
+
+    document.querySelectorAll('.btn-toggle-completed-months').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const kpiId = btn.getAttribute('data-kpi-id');
+        const kpi = state.kpiYears.find(k => k.id === kpiId);
+        if (kpi) toggleHiddenCompletedMonths(kpi.id, kpi.title);
+      });
+    });
+
+    document.querySelectorAll('.btn-undo-month').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const kpiIdx = parseInt(btn.getAttribute('data-kpi-idx'), 10);
+        const mgIdx = parseInt(btn.getAttribute('data-mg-idx'), 10);
+        const kpi = state.kpiYears[kpiIdx];
+        const mg = kpi && kpi.monthlyGoals ? kpi.monthlyGoals[mgIdx] : null;
+        if (mg) {
+          mg.completed = false;
+          saveData();
+          showToast(`已回復為尚未完成：${mg.title}`);
+        }
+      });
+    });
+
     document.querySelectorAll('.btn-kpi-toggle-done').forEach(btn => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         const kpiIdx = parseInt(btn.getAttribute('data-kpi-idx'), 10);
         const kpi = state.kpiYears[kpiIdx];
         if (!kpi) return;
-        const currentlyDone = isYearKpiCompleted(kpi);
-        if (currentlyDone) {
-          kpi.completed = false;
-          if (kpi.monthlyGoals && kpi.monthlyGoals.length > 0 && kpi.monthlyGoals.every(m => m.completed)) {
-            kpi.monthlyGoals.forEach(m => { m.completed = false; });
+
+        // 若此年誌含有月目標：綠色勾改為「隱藏／顯示已完成的月目標」（絕不誤改月目標狀態！）
+        if (kpi.monthlyGoals && kpi.monthlyGoals.length > 0) {
+          const completedCount = kpi.monthlyGoals.filter(m => m.completed).length;
+          if (completedCount === 0 && !state.hiddenCompletedMonthsMap[kpi.id]) {
+            showToast(`「${kpi.title}」目前尚無已完成的月目標可隱藏`);
+            return;
           }
-          saveData();
-          showToast(`已將「${kpi.title}」設為進行中`);
-        } else {
-          kpi.completed = true;
-          if (kpi.monthlyGoals && kpi.monthlyGoals.length > 0) {
-            kpi.monthlyGoals.forEach(m => { m.completed = true; });
-          }
-          saveData();
-          showToast(`已標記「${kpi.title}」為已完成！`);
+          toggleHiddenCompletedMonths(kpi.id, kpi.title);
+          return;
         }
+
+        // 若為無月目標的簡易年度 KPI：切換本身完成狀態
+        const currentlyDone = isYearKpiCompleted(kpi);
+        kpi.completed = !currentlyDone;
+        saveData();
+        showToast(kpi.completed ? `已標記「${kpi.title}」為已完成！` : `已將「${kpi.title}」回復為進行中`);
       });
     });
 
