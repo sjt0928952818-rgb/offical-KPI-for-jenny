@@ -1886,3 +1886,75 @@ body {
   color: var(--accent);
   font-weight: 700;
 }
+
+/* Inline Search Keyword Highlight inside Journal Content */
+.search-inline-highlight {
+  background: #fef08a;
+  color: #854d0e;
+  font-weight: 700;
+  border-radius: 3px;
+  padding: 0 2px;
+  box-shadow: 0 0 0 1px rgba(234, 179, 8, 0.4);
+}
+
+[data-theme="dark"] .search-inline-highlight {
+  background: #ca8a04;
+  color: #fefce8;
+}
+
+.reflection-card.search-match {
+  border-color: #eab308 !important;
+  box-shadow: 0 0 0 2px rgba(234, 179, 8, 0.25);
+}
+
+/* Completed Year KPI Hide / Show Toggle Button */
+.btn-toggle-completed-kpi {
+  width: 100%;
+  margin-top: 6px;
+  padding: 6px 10px;
+  background: var(--bg-secondary);
+  border: 1px dashed var(--border-color);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: all 0.15s ease;
+}
+
+.btn-toggle-completed-kpi:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.kpi-year-card.kpi-completed {
+  opacity: 0.85;
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+/* KPI Report Date Sort Button */
+.btn-kpi-sort {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 10px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: all 0.15s ease;
+}
+
+.btn-kpi-sort:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-light);
+}
